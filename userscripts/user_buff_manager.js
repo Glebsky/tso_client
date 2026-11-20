@@ -1,67 +1,33 @@
-/**
- * Buff Manager 2.4.0
- *
- * Buff template manager for The Settlers Online client, built on the stock buff module (6-buffs.js).
- *  - Window styled to match classic client windows (window_*, btn_* textures),
- *    isolated from Bootstrap styles (custom classes, scoped to #buffManagerModal);
- *  - Texts from the in-game localization (loca) and the client translations, images from game assets.
- *    Own texts (queue features) only in English, Russian and German: every other language shows the
- *    game text of the closest meaning, never a text of another language;
- *  - Template recording like the stock module: every own buff applied to a building of the recorded
- *    island is captured (any buff type, already recorded buildings are kept), record more, discard;
- *  - Templates compatible with SaveLoadTemplate('buff') files; saving remembers the chosen file;
- *    recent template cards with rename, delete and quick start; every card shows the owner of its
- *    island, the templates of the viewed island come first, the others offer to visit their island;
- *  - A template is used only on its island (like the stock module): on another island its rows are
- *    marked, Apply and quick start are not offered, "Visit island" opens it. Buildings of another
- *    player are never selected; commands wait while another island is shown, also while the client
- *    still shows the previous island after a visit (commands always go to the shown island);
- *  - Apply engine sending like the stock module: one APPLY_BUFF command (SendServerAction) per pause
- *    (1 s like its TimedQueue, or faster), each command once, from the first star menu stack of the
- *    buff while it has items (GetAmount), then from the next stack of the same buff; the first command
- *    goes at once. A FIFO queue of templates (start one template and immediately the next one), pause
- *    while another island is open, cancellation per template or of the whole queue;
- *  - Every check is made when the rows are chosen (window or quick start, cBuff.IsApplyable included):
- *    short production waits of a working building (resources, warehouse, settler, tools) are selected
- *    like in the stock module, the options only concern stopped buildings and mines. The queue sends
- *    the selection as it is; only a building that has a buff by the time of its command (e.g. from the
- *    area buff of an earlier row, the client and the server would refuse the command) gets none and
- *    counts as already buffed;
- *  - Results: a command is confirmed by the 'buffApplied' notification or by the building itself
- *    (missed or foreign notifications); "Complete" is shown while the buff is active, then the row can
- *    be buffed again; a command without a result in time is not sent again, its row is marked as
- *    failed (the current state of the building in the tooltip) and can be sent again;
- *  - Live window: every confirmed command, every buff placed on a listed building (star menu,
- *    friends, other scripts) and every restore of the minimized window update the rows at once;
- *    the game state is analysed again periodically and only changed parts are redrawn.
- *
+/*
+ * Buff Manager 2.4.1 for The Settlers Online.
  * Author: MadFx
  */
 (function () {
     'use strict';
 
-    var VERSION = '2.4.0';
+    var VERSION = '2.4.1';
     var MODAL_ID = 'buffManagerModal';
     var SEL = '#' + MODAL_ID;
     var SETTINGS_KEY = 'BUFF_MANAGER_SETTINGS';
     var TRACKER_NAME = 'buffManagerV2';
     var TEMPLATE_MODULE = 'buff';
     var CMD_APPLY_BUFF = 61;
-    var SPEEDS = [1000, 700, 500];      // pause between two commands, ms (1000 = TimedQueue of the stock module)
-    var EARLY_CHECK = 1500;             // from then on a sent command is also confirmed by its building
-    var RESULT_TIMEOUT = 15000;         // no result within this time: the command failed (it is not sent again)
-    var STOCK_RELOAD = 1000;            // star menu stacks of a buff without items are looked up again at most this often
-    var STOCK_MAX_AGE = 30000;          // star menu stacks used by the queue are looked up again after this time
-    var DONE_HOLD = 30000;              // a confirmed row stays 'done' at least this long, then while its buff is active
-    var ZONE_SETTLE = 1500;             // after another island was opened, commands wait until it is loaded
-    var ZONE_STALE_MAX = 20000;         // longest wait for the zone of a just opened island to replace the previous one
-    var OWNER_SAMPLE = 6;               // buildings sampled for the owner of the shown island
+    var SPEEDS = [1000, 700, 500];      // Command spacing, ms.
+    var EARLY_CHECK = 1000;             // Delay before checking building state, ms.
+    var RESULT_TIMEOUT = 15000;         // Wait before retry/failure, ms.
+    var MAX_SENDS = 2;                  // Maximum sends, including the initial attempt.
+    var STOCK_RELOAD = 1000;            // Minimum refresh interval when stock is missing, ms.
+    var STOCK_MAX_AGE = 30000;          // Maximum cached stock age, ms.
+    var DONE_HOLD = 30000;              // Minimum done display time, ms.
+    var ZONE_SETTLE = 1500;             // Minimum wait after an island change, ms.
+    var ZONE_STALE_MAX = 20000;         // Stale-zone wait cap, ms.
+    var OWNER_SAMPLE = 6;               // Buildings sampled for island ownership.
     var PUMP_TICK = 250;
-    var KEEP_DONE = 5;                  // finished templates kept for the summary
-    var AUTO_REFRESH = 10000;           // full analysis of the open window (only changed parts are redrawn)
-    var SETTLE_REFRESH = 2000;          // one more full analysis after the queue is finished
+    var KEEP_DONE = 5;                  // Completed runs kept in the summary.
+    var AUTO_REFRESH = 10000;           // Full analysis interval, ms; redraw changes only.
+    var SETTLE_REFRESH = 2000;          // Delayed refresh after the queue finishes, ms.
     var UI_TICK = 1000;
-    var WATCH_TICK = 1000;              // the shown island is watched all the time (visits are seen step by step)
+    var WATCH_TICK = 1000;              // Island-watch interval, ms.
     var REFRESH_DELAY = 120;
     var SEARCH_DELAY = 200;
     // cBuff.IsApplyable() results (CURSOR_VALID codes) handled by the manager.
@@ -76,9 +42,7 @@
         }
     } catch (ePrev) { }
 
-    /* ------------------------------------------------------------------ */
-    /* Utilities                                                           */
-    /* ------------------------------------------------------------------ */
+    /* Utilities */
 
     function safe(fn, def) {
         try {
@@ -104,9 +68,7 @@
     function isArr(a) { return Object.prototype.toString.call(a) === '[object Array]'; }
     function trim(s) { return String(s == null ? '' : s).replace(/^\s+|\s+$/g, ''); }
 
-    /* ------------------------------------------------------------------ */
-    /* Localisation: every visible text comes from the game loca            */
-    /* ------------------------------------------------------------------ */
+    /* Localisation: every visible text comes from the game loca */
 
     var LOCA = {
         menu: [['LAB', 'UseProduction'], ['LAB', 'Buffs']],
@@ -316,9 +278,7 @@
         try { game.showAlert(msg); } catch (e) { log(e); }
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Persistent settings                                                 */
-    /* ------------------------------------------------------------------ */
+    /* Persistent settings */
 
     function normPath(p) {
         return p ? String(p).replace(/\\/g, '/').toLowerCase() : '';
@@ -628,9 +588,7 @@
         visitZone(t.rec.zoneId);
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Runtime state                                                       */
-    /* ------------------------------------------------------------------ */
+    /* Runtime state */
 
     var S = {
         record: null,        // { zoneId, zoneUser, data: [{ buffName, buiGrid, buiName }] }
@@ -678,9 +636,7 @@
         seq: 0
     };
 
-    /* ------------------------------------------------------------------ */
-    /* Game images -> CSS classes (each bitmap is encoded only once)        */
-    /* ------------------------------------------------------------------ */
+    /* Game images -> CSS classes (each bitmap is encoded only once) */
 
     var _uri = {}, _icls = {}, _icss = [], _iseq = 0;
 
@@ -840,9 +796,7 @@
         return R;
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Game access                                                         */
-    /* ------------------------------------------------------------------ */
+    /* Game access */
 
     function gi() { return safe(function () { return game.gi; }, null); }
 
@@ -898,13 +852,15 @@
         return rec ? (rec.zoneUser || zoneOwnerName(rec.zoneId) || String(rec.zoneId)) : '';
     }
 
-    // Owner of a building: the client writes it into the building description
-    // (<Building name='..' grid='..' player='<id>' ... />); null when unknown.
+    // Owner of a building: getPlayerID() on cBuilding, with the building description
+    // (<Building name='..' grid='..' player='<id>' ... />) as fallback; null when unknown.
     var OWNER_RE = /\bplayer='(-?\d+)'/;
     function buildingOwner(bui) {
         if (!bui) return null;
+        var id = Number(safe(function () { return bui.getPlayerID(); }, 0));
+        if (id > 0) return id;
         var m = OWNER_RE.exec(String(safe(function () { return bui.toString(); }, '') || ''));
-        var id = m ? Number(m[1]) : 0;
+        id = m ? Number(m[1]) : 0;
         return id > 0 ? id : null;
     }
 
@@ -961,9 +917,7 @@
         return u ? String(u.uniqueID1) + '_' + String(u.uniqueID2) : '';
     }
 
-    // Star menu stacks grouped by buff name, in the order of the star menu; withQueue subtracts the
-    // commands the queue still has to send or the server has not answered yet (what is left for
-    // another template).
+    // Group star-menu stacks by buff; subtract this queue's reservations when requested.
     function collectStacks(withQueue) {
         var out = {}, vec = buffVector(), name, i;
         var n = vec ? Number(safe(function () { return vec.length; }, 0)) : 0;
@@ -994,8 +948,12 @@
     }
 
     function durMode(zoneId) {
-        if (isHomeZone(zoneId)) return 0;
-        return safe(function () { return curPlayer().hasActivePremiumAccount(); }, false) ? 31 : 1;
+        // mHomePlayer owns the viewed island; duration follows the acting player.
+        var player = curPlayer();
+        var home = safe(function () { return player.GetHomeZoneId(); }, null);
+        if (home === null) home = myId();
+        if (Number(zoneId) === Number(home)) return 0;
+        return safe(function () { return player.hasActivePremiumAccount(); }, false) ? 31 : 1;
     }
 
     function buffDuration(def, mode) {
@@ -1008,12 +966,32 @@
 
     function activeBuff(bui, t) {
         var pb = safe(function () { return bui.productionBuff; }, null);
-        if (!pb || !safe(function () { return pb.IsActive(t); }, false)) return null;
+        if (!pb) {
+            var vec = safe(function () { return bui.mBuffs_vector; }, null);
+            var n = vec ? Number(safe(function () { return vec.length; }, 0)) : 0;
+            for (var i = 0; i < n; i++) {
+                var cand = safe(function () { return vec[i]; }, null);
+                var cd = cand ? safe(function () { return cand.GetBuffDefinition(); }, null) : null;
+                var cn = cd ? String(safe(function () { return cd.GetName_string(); }, '') || '') : '';
+                var dur0 = cd ? Number(safe(function () { return cd.getDuration(cand.GetApplicanceMode()); }, 0)) : 0;
+                if (cn && !isRemoveBuff(cn) && cn.indexOf('ChangeDefaultSkin') < 0 && cn.indexOf('ChangeSkin') < 0 &&
+                        cn.indexOf('ChangeColorScheme') < 0 && (dur0 > 0 || safe(function () { return cd.GetBuffType(); }, 0) === 0)) {
+                    pb = cand;
+                    break;
+                }
+            }
+        }
+        if (!pb) return null;
         var def = safe(function () { return pb.GetBuffDefinition(); }, null);
         var name = def ? String(safe(function () { return def.GetName_string(); }, '') || '') : '';
-        if (isRemoveBuff(name)) return null;
+        if (!name || isRemoveBuff(name)) return null;
         var start = Number(safe(function () { return pb.GetStartTime(); }, 0)) || 0;
         var dur = Number(safe(function () { return def.getDuration(pb.GetApplicanceMode()); }, 0)) || 0;
+        if (!safe(function () { return pb.IsActive(t); }, false)) {
+            // During a client-server clock resync (dServerClientUpdateVO), GetClientTime() can lag behind
+            // or jump until RefreshZone finishes; if the buff has a valid future end or was just placed, treat as active.
+            if (!(dur > 0 && start > 0 && start + dur > t && t + 120000 >= start)) return null;
+        }
         return { name: name, end: (start > 0 && dur > 0) ? start + dur : 0 };
     }
 
@@ -1053,9 +1031,7 @@
         return { endless: false, ms: (cycle > 0 && per > 0) ? left / per * cycle : Infinity };
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Analysis                                                            */
-    /* ------------------------------------------------------------------ */
+    /* Analysis */
 
     var BAD = { zone: 1, missing: 1, foreign: 1, unavail: 1, nostock: 1, failed: 1, depleted: 1 };
     var BUFFED = { buffed: 1, done: 1, pending: 1, queued: 1 };
@@ -1063,9 +1039,7 @@
     // and is buffed like in the stock module. The other states stop the production (option).
     var WAITS = { noRes: 1, whFull: 1, noSettler: 1, noTools: 1 };
 
-    // State for the selection (the only check: the queue sends the chosen rows as they are).
-    // zoneOk: the island of the template is shown (loading: it is opened but not shown yet);
-    // owner: the player its buildings must belong to (null: not checked).
+    // Selection context: zoneOk means loaded; owner=null disables ownership checks.
     function makeCtx(zoneId) {
         var w = zoneWatch(), zone = curZone(), viewed = viewedZone(), z = Number(zoneId);
         var same = isFinite(z) && z === viewed, ok = same && !!zone && !w.stale;
@@ -1084,14 +1058,8 @@
         };
     }
 
-    // Island watch: the viewed island, its buildings count and their owner, with the time of the last
-    // change (the first loaded island seen counts as settled). Right after another island was opened the client may
-    // still show the zone of the previous one: its buildings do not belong to the owner of the opened
-    // island, the zone is stale (at most ZONE_STALE_MAX; commands keep waiting while the owner of the
-    // shown zone is not the one of the island). An island that turns out to belong to another player
-    // than its id tells is trusted when its zone replaced the one of the previous island after the
-    // visit. A zone of an unexpected owner is sampled again every second (its replacement is seen also
-    // with the same number of buildings).
+    // Track island changes and stale data; re-sample unexpected owners each second.
+    // Stale-zone waiting is capped by ZONE_STALE_MAX.
     function zoneWatch() {
         var z = curZone(), v = viewedZone(), w = E.zw, t = now();
         var n = z ? Number(safe(function () { return z.mStreetDataMap.GetBuildings_vector().length; }, 0)) : -1;
@@ -1133,9 +1101,7 @@
         return w;
     }
 
-    // Owner the buildings of the shown island must have (null: not checked). The island of the expected
-    // owner is checked even when a few buildings belong to others; an island of several players whose
-    // owner is not the expected one (shared island) is not checked.
+    // Expected building owner; null skips ownership checks on shared islands.
     function rowOwner(zoneId, w) {
         var exp = zoneOwnerId(zoneId);
         if (exp === null || w.own === null || w.own === exp || w.own === Number(zoneId)) return exp;
@@ -1153,10 +1119,15 @@
         return w.v + ':' + w.n + ':' + (w.stale ? 's' : '') + (w.own === null ? '' : w.own);
     }
 
-    // Commands may go (like the stock module they go to the shown island): the island of the template
-    // is shown and loaded, it was opened at least ZONE_SETTLE ago and the shown zone is not the
-    // previous island still shown after a visit. The rows themselves are not checked again.
+    // Wait for the template island to settle, outside refresh and packet loss.
+    // Individual rows are not revalidated here.
     function zoneReady(zoneId) {
+        var g = gi();
+        if (g && (safe(function () { return g.mRefreshZoneIsActive; }, false) ||
+                safe(function () { return g.mPacketLost; }, false) ||
+                safe(function () { return g.mConnectionLost; }, false))) {
+            return false;
+        }
         var w = zoneWatch();
         return w.v === Number(zoneId) && w.n > 0 && !w.stale && now() - w.vAt >= ZONE_SETTLE;
     }
@@ -1205,9 +1176,8 @@
         var act = after ? null : activeBuff(bui, ctx.now);
         r.act = act;
         if (!after) {
-            // Result of the last command: 'done' while the building shows it (at least DONE_HOLD, a buff
-            // without duration until the window is reset), then the row is analysed again (the buff
-            // expired: it can be buffed again). A failed row is marked on top of its analysis.
+            // Keep done while the effect is visible or within DONE_HOLD; durationless results persist.
+            // Expired effects are analysed again; failures retain their marker.
             var key = ctx.zoneId + ':' + grid, res = E.res[key];
             if (res && res.buff === buffName) {
                 var hit = remove ? !act : !!(act && act.name === buffName);
@@ -1384,9 +1354,7 @@
         return out;
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Buff events (own tracker, never the stock 'buff' one)               */
-    /* ------------------------------------------------------------------ */
+    /* Buff events (own tracker, never the stock 'buff' one) */
 
     var tracker = null;
 
@@ -1425,8 +1393,7 @@
         if (!S.disposed && (busy() || S.rec || S.uiT)) subscribe(); else unsubscribe();
     }
 
-    // BuffAppliedNotification { buff, target, amount, buffOwnerID }: sent by the client when a game tick
-    // applies a buff on the viewed island (whoever placed it), i.e. after the server accepted it.
+    // Client buffApplied notification; it does not by itself prove a successful effect.
     function onBuff(e) {
         if (S.disposed) return;
         var d = e ? e.data : null;
@@ -1459,9 +1426,7 @@
         if (hit || mine) requestRefresh(false);
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Apply engine: FIFO queue of templates, one paced sender              */
-    /* ------------------------------------------------------------------ */
+    /* Apply engine: FIFO queue of templates, one paced sender */
 
     function busy() { return E.runs.length > 0; }
 
@@ -1503,10 +1468,8 @@
         E.dirty = true;
     }
 
-    // st: 'done' (confirmed), 'unk' (sent, its island was not shown to see the result: counted as done,
-    // like every command of the stock module), 'buffed' (the building has another buff by now: no
-    // command, or the server refused it), 'fail', 'skip' (cancelled); why: 'nostock' (no star menu item
-    // left for the command), 'unavail' (the client did not take it), 'cancel'.
+    // Results: done, unk (counted as done), buffed, fail, skip.
+    // Reasons: nostock, unavail, cancel.
     function finishJob(job, st, why) {
         if (job.st !== 'wait' && job.st !== 'sent') return;
         job.st = st;
@@ -1539,7 +1502,7 @@
             run.jobs.push({
                 run: run, key: zoneId + ':' + grid, buiGrid: grid,
                 buffName: String(it.buffName || ''), buiName: String(it.buiName || ''),
-                st: 'wait', why: '', sentAt: 0, stack: ''
+                st: 'wait', why: '', sends: 0, sentAt: 0, stack: ''
             });
         }
         if (!run.jobs.length) return null;
@@ -1556,10 +1519,7 @@
         return run;
     }
 
-    // Apply button: the rows selected in the window go to the queue as they are shown (also while
-    // another template runs); nothing is analysed again (only rows not analysed for this template).
-    // The first command goes before the window is updated; a minimized window is analysed again when
-    // it is restored.
+    // Enqueue selected rows without re-analysis; send before refreshing the window.
     function startRun() {
         if (S.rec || !S.record) return;
         if (!S.ctx || S.rowsOf !== S.record || S.rows.length !== S.record.data.length) analyzeAll();
@@ -1633,73 +1593,74 @@
         }, SETTLE_REFRESH);
     }
 
-    // Sends the next command in queue order like the stock module: every chosen row as it is, one
-    // command per pause, each command once. A building waits until the earlier command for it is
-    // finished; a template of another island waits until that island is open and loaded (commands
-    // always go to the shown island). A building that has a buff by now (e.g. from the area buff of an
-    // earlier row: the client and the server would refuse the command) gets none and counts as
-    // already buffed; without a star menu item left for its buff the command failed.
+    // Pace FIFO jobs; retries take priority and wait for their island to be ready.
+    // Skip already-buffed buildings; missing stock fails the job.
     function sendNext(t) {
         var changed = false, zc = null, vok = null;
         for (var i = 0; i < E.runs.length; i++) {
             var run = E.runs[i], ready = null;
             if (run.cancelled) continue;
-            for (var j = 0; j < run.jobs.length; j++) {
-                var job = run.jobs[j];
-                if (job.st !== 'wait') continue;
-                var l = E.pend[job.key];
-                if (l && l[0] !== job) continue;
-                if (ready === null) {
-                    ready = zoneReady(run.zoneId);
-                    if (!!run.waitZone === ready) {
-                        run.waitZone = !ready;
-                        changed = true;
+            for (var pass = 0; pass < 2; pass++) {
+                for (var j = 0; j < run.jobs.length; j++) {
+                    var job = run.jobs[j];
+                    if (job.st !== 'wait') continue;
+                    if (pass === 0 ? !(job.sends > 0) : (job.sends > 0)) continue;
+                    var l = E.pend[job.key];
+                    if (l && l[0] !== job) continue;
+                    if (ready === null) {
+                        ready = zoneReady(run.zoneId);
+                        if (!!run.waitZone === ready) {
+                            run.waitZone = !ready;
+                            changed = true;
+                        }
                     }
+                    if (!ready) break;
+                    if (vok === null) vok = !!buffVector();
+                    if (!vok) return changed;                   // star menu not available right now
+                    var it = stockItem(job.buffName, t);
+                    zc = zc || { zone: curZone(), now: clientTime(), player: curPlayer(), gi: gi() };
+                    if (!isRemoveBuff(job.buffName)) {
+                        var bState = buffedStateNow(job, it, zc);
+                        if (bState) {
+                            finishJob(job, bState);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    if (!it) {
+                        finishJob(job, 'fail', 'nostock');
+                        changed = true;
+                        continue;
+                    }
+                    sendJob(job, it, t);
+                    return true;
                 }
-                if (!ready) break;
-                if (vok === null) vok = !!buffVector();
-                if (!vok) return changed;                   // star menu not available right now
-                var it = stockItem(job.buffName, t);
-                zc = zc || { zone: curZone(), now: clientTime(), player: curPlayer(), gi: gi() };
-                if (!isRemoveBuff(job.buffName) && buffedNow(job, it, zc)) {
-                    finishJob(job, 'buffed');
-                    changed = true;
-                    continue;
-                }
-                if (!it) {
-                    finishJob(job, 'fail', 'nostock');
-                    changed = true;
-                    continue;
-                }
-                sendJob(job, it, t);
-                return true;
+                if (ready === false) break;
             }
         }
         return changed;
     }
 
-    // The building of a command has a buff by now (cBuff.IsApplyable: MAX_BUFFS; e.g. the area buff of
-    // an earlier row reached it, or it was buffed by hand meanwhile).
-    function buffedNow(job, it, zc) {
-        var ap = it ? safe(function () { return it.b.IsApplyable(zc.player, zc.gi, job.buiGrid); }, null) : null;
-        if (typeof ap === 'number') return ap === AP_MAX_BUFFS;
-        if (ap) return false;
+    // Existing effect: done for this sent job, buffed for other cases, otherwise an empty string.
+    function buffedStateNow(job, it, zc) {
         var bui = sentBuilding(job, zc);
-        return !!(bui && activeBuff(bui, zc.now));
+        var act = bui ? activeBuff(bui, zc.now) : null;
+        if (act) return (job.sends > 0 && act.name === job.buffName) ? 'done' : 'buffed';
+        var ap = it ? safe(function () { return it.b.IsApplyable(zc.player, zc.gi, job.buiGrid); }, null) : null;
+        if (typeof ap === 'number' && ap === AP_MAX_BUFFS) return job.sends > 0 ? 'done' : 'buffed';
+        return '';
     }
 
-    // Star menu stack for the next command of a buff, like the stock module: the first stack of the
-    // buff in the star menu with an item left (GetAmount less the commands sent from it that the server
-    // has not answered yet), then the next stack of the buff. The stacks are looked up when the queue
-    // starts, after another island was shown, every STOCK_MAX_AGE and (at most every STOCK_RELOAD)
-    // when none of them has an item left.
+    // Use the first stack after this queue's reservations.
+    // Refresh on player/zone changes, cache expiry or missing stock.
     function stockItem(name, t) {
-        var s = E.stock, v = E.zw ? E.zw.vAt : 0, it;
-        if (!s || s.v !== v || t - s.at >= STOCK_MAX_AGE) s = E.stock = { at: t, v: v, map: readStock() };
+        var s = E.stock, v = E.zw ? E.zw.vAt : 0, p = curPlayer(), it;
+        if (!s || s.v !== v || s.p !== p || t - s.at >= STOCK_MAX_AGE) s = E.stock = { at: t, v: v, p: p, map: readStock() };
         it = freeItem(s.map[name]);
         if (it || t - s.at < STOCK_RELOAD) return it;
         s.map = readStock();
         s.at = t;
+        s.p = p;
         return freeItem(s.map[name]);
     }
 
@@ -1739,6 +1700,7 @@
             finishJob(job, 'fail', 'unavail');
             return;
         }
+        job.sends = (job.sends || 0) + 1;
         job.st = 'sent';
         job.sentAt = t;
         job.stack = it.id;
@@ -1763,8 +1725,7 @@
         return (bui && String(safe(function () { return bui.GetBuildingName_string(); }, '')) === job.buiName) ? bui : null;
     }
 
-    // Result shown by the building of a sent command: 'done' (it shows the buff; RemoveBuff: no buff
-    // any more), 'buffed' (it shows another buff: the server refused the command), '' (none yet).
+    // Observe the effect: done, buffed for another effect, or an empty string when inconclusive.
     function sentState(job, ctx) {
         var bui = sentBuilding(job, ctx);
         if (!bui) return '';
@@ -1773,9 +1734,8 @@
         return act ? (act.name === job.buffName ? 'done' : 'buffed') : '';
     }
 
-    // Sent commands: done with the 'buffApplied' notification or as soon as the building shows the
-    // buff (also when the notification is missed). A command is never sent again: without a result in
-    // time it failed; when its island is not shown to check it, its result is unknown (counted as done).
+    // Check sent jobs against building state; retry after RESULT_TIMEOUT up to MAX_SENDS.
+    // An unseen island at timeout produces unk, currently counted as done.
     function checkSent(t) {
         var changed = false, zs = {};
         for (var i = 0; i < E.runs.length; i++) {
@@ -1786,7 +1746,23 @@
                 var zc = own(zs, run.zoneId) ? zs[run.zoneId] :
                     (zs[run.zoneId] = { zone: curZone(), now: clientTime(), zoneOk: zoneReady(run.zoneId) });
                 var v = zc.zoneOk ? sentState(job, zc) : '';
-                if (!v && age >= RESULT_TIMEOUT) v = run.cancelled ? 'skip' : (zc.zoneOk ? 'fail' : 'unk');
+                if (!v && age >= RESULT_TIMEOUT) {
+                    if (run.cancelled) {
+                        v = 'skip';
+                    } else if (!zc.zoneOk) {
+                        // Do not time out while a zone refresh or packet loss recovery is in progress on this island.
+                        if (viewedZone() === Number(run.zoneId)) continue;
+                        v = 'unk';
+                    } else if ((job.sends || 1) < MAX_SENDS) {
+                        job.st = 'wait';
+                        job.stack = '';
+                        touch(job);
+                        changed = true;
+                        continue;
+                    } else {
+                        v = 'fail';
+                    }
+                }
                 if (!v) continue;
                 finishJob(job, v, v === 'skip' ? 'cancel' : '');
                 changed = true;
@@ -1901,9 +1877,7 @@
         requestRefresh(true);
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Recording (the stock module rules)                                  */
-    /* ------------------------------------------------------------------ */
+    /* Recording (the stock module rules) */
 
     function cloneRecord(rec) {
         if (!rec) return null;
@@ -1973,9 +1947,7 @@
         updateRecPanel();
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Templates (compatible with the stock buff module files)             */
-    /* ------------------------------------------------------------------ */
+    /* Templates (compatible with the stock buff module files) */
 
     function normalizeRecord(d) {
         if (!d || typeof d !== 'object' || !isArr(d.data)) return null;
@@ -2156,9 +2128,7 @@
         if (!setMinimized(true)) hideWindow();
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Styles: everything is scoped to the manager window                  */
-    /* ------------------------------------------------------------------ */
+    /* Styles: everything is scoped to the manager window */
 
     function btnBg(kind) {
         return 'background-image:url(images/btn_' + kind + '_left.png),url(images/btn_' + kind + '_right.png),url(images/btn_' + kind + '_middle.png);';
@@ -2449,9 +2419,7 @@
         (document.head || document.getElementsByTagName('head')[0]).appendChild(el);
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Window helpers                                                      */
-    /* ------------------------------------------------------------------ */
+    /* Window helpers */
 
     function isShown($m) {
         var d = ($m && $m.length) ? $m.data('bs.modal') : null;
@@ -2510,9 +2478,7 @@
         $m.remove();
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Rendering                                                           */
-    /* ------------------------------------------------------------------ */
+    /* Rendering */
 
     // status -> [icon, text id, colour]
     var ST = {
@@ -3116,9 +3082,7 @@
         if (expired) requestRefresh(true);
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Tooltips (own, inside the dialog: the HTML layer is clipped to it)   */
-    /* ------------------------------------------------------------------ */
+    /* Tooltips (own, inside the dialog: the HTML layer is clipped to it) */
 
     function hideTip() {
         if (S.tip) S.tip.style.display = 'none';
@@ -3158,9 +3122,7 @@
         if (a && !(document.body.contains(a) && $(a).is(':visible'))) hideTip();
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Events                                                              */
-    /* ------------------------------------------------------------------ */
+    /* Events */
 
     function rowGrid($el) {
         return Number($el.closest('tr').attr('data-g'));
@@ -3399,9 +3361,7 @@
         $m.find('.bm-tbody').on('scroll.bm2', hideTip);
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Refresh loop                                                        */
-    /* ------------------------------------------------------------------ */
+    /* Refresh loop */
 
     function startUi() {
         stopUi();
@@ -3520,9 +3480,7 @@
         }
     }
 
-    /* ------------------------------------------------------------------ */
-    /* Init / dispose                                                      */
-    /* ------------------------------------------------------------------ */
+    /* Init / dispose */
 
     var API = null;
 
