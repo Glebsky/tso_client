@@ -1,11 +1,11 @@
 /*
- * Buff Manager 2.4.1 for The Settlers Online.
+ * Buff Manager 2.4.3 for The Settlers Online.
  * Author: MadFx
  */
 (function () {
     'use strict';
 
-    var VERSION = '2.4.1';
+    var VERSION = '2.4.3';
     var MODAL_ID = 'buffManagerModal';
     var SEL = '#' + MODAL_ID;
     var SETTINGS_KEY = 'BUFF_MANAGER_SETTINGS';
@@ -13,10 +13,10 @@
     var TEMPLATE_MODULE = 'buff';
     var CMD_APPLY_BUFF = 61;
     var SPEEDS = [1000, 700, 500];      // Command spacing, ms.
-    var EARLY_CHECK = 1000;             // Delay before checking building state, ms.
-    var RESULT_TIMEOUT = 15000;         // Wait before retry/failure, ms.
+    var RESULT_TIMEOUT = 15000;         // Fallback observation deadline, not proof of failure.
     var MAX_SENDS = 2;                  // Maximum sends, including the initial attempt.
     var STOCK_RELOAD = 1000;            // Minimum refresh interval when stock is missing, ms.
+    var STOCK_WAIT = {};                // Inventory is not reliable enough to finish a job.
     var STOCK_MAX_AGE = 30000;          // Maximum cached stock age, ms.
     var DONE_HOLD = 30000;              // Minimum done display time, ms.
     var ZONE_SETTLE = 1500;             // Minimum wait after an island change, ms.
@@ -31,7 +31,7 @@
     var REFRESH_DELAY = 120;
     var SEARCH_DELAY = 200;
     // cBuff.IsApplyable() results (CURSOR_VALID codes) handled by the manager.
-    var AP_NO_DEPOSIT = 13, AP_MAX_BUFFS = 25, AP_BLOCKED = 28;
+    var AP_NO_BUILDING = 12, AP_NO_DEPOSIT = 13, AP_MAX_BUFFS = 25, AP_BLOCKED = 28;
     var DEFAULTS = { buffStopped: false, safeMines: true, delay: SPEEDS[0], autoMin: true };
     var TOKEN = { version: VERSION };
 
@@ -87,6 +87,7 @@
         buffed: [['MEL', 'PlacedBuff']],
         done: [['LAB', 'Complete']],
         pending: [['LAB', 'SpecialistTaskWaitForConfirmation']],
+        unconfirmed: [['LAB', 'NotAvailable']], // N/A: no reliable result for this send.
         failed: [['ALT', 'ZoneTimedBuffCannotPlace'], ['MEL', 'ServerCallFailed']],
         unavailable: [['LAB', 'Unavailable']],
         nostock: [['LAB', 'Missing_Resources']],
@@ -153,7 +154,7 @@
         'en-uk': {
             queued: 'Queued', enqueue: 'Add to queue', quick: 'Use now (the template is added to the queue)',
             templates: 'Templates', inQueue: 'Queue', autoMin: 'Minimize the window on start',
-            waitZone: 'Waiting for the island', loadTpl: 'Load template', recStart: 'Start recording',
+            stockShort: 'Not enough buffs', waitStock: 'Waiting for buff stock', waitZone: 'Waiting for the island', loadTpl: 'Load template', recStart: 'Start recording',
             recStop: 'Stop recording', recProgress: 'Recording in progress!', recMore: 'Record more',
             recStarted: 'Recording started', recStopped: 'Recording stopped', sent: 'Command sent',
             badTpl: 'Bad template file', otherIsland: 'Other island', otherIslands: 'Other islands',
@@ -162,6 +163,7 @@
             noSettler: 'Waiting for a settler'
         },
         'ru-ru': {
+            stockShort: 'Не хватает бафов', waitStock: 'Ожидание запаса бафов',
             queued: 'В очереди', enqueue: 'В очередь', quick: 'Использовать сразу (шаблон встанет в очередь)',
             templates: 'Шаблоны', inQueue: 'Очередь', autoMin: 'Сворачивать окно при запуске',
             waitZone: 'Ожидание острова', otherIsland: 'Другой остров', otherIslands: 'Другие острова',
@@ -170,6 +172,7 @@
             noSettler: 'Ожидание поселенца'
         },
         'de-de': {
+            stockShort: 'Nicht genug Förderungen', waitStock: 'Warten auf Förderungen',
             queued: 'In Warteschlange', enqueue: 'Zur Warteschlange', quick: 'Sofort anwenden (Vorlage kommt in die Warteschlange)',
             templates: 'Vorlagen', inQueue: 'Warteschlange', autoMin: 'Fenster beim Start minimieren',
             waitZone: 'Warten auf die Insel', otherIsland: 'Andere Insel', otherIslands: 'Andere Inseln',
@@ -187,6 +190,8 @@
         templates: [['LAB', 'History'], ['LAB', 'LatestChanges']],
         inQueue: [['LAB', 'OrdersWaiting']],
         autoMin: [['TOT', 'eventpanelbutton_closewindow'], ['LAB', 'Close']],
+        stockShort: [['LAB', 'Missing_Resources']],
+        waitStock: [['LAB', 'SpecialistTaskWaitForConfirmation']],
         waitZone: [['LAB', 'VisitIsland'], ['LAB', 'VisitZone'], ['LAB', 'Visit']],
         otherIsland: [['client', 'buff_wrong_zone'], ['LAB', 'VisitIsland'], ['LAB', 'Visit']],
         otherIslands: [['LAB', 'VisitIsland'], ['LAB', 'Visit']],
@@ -575,7 +580,7 @@
         }
         enqueueRecord(t.rec, t.name, items);
         alertMsg(t.name + ': ' + txt('sent'));
-        refresh(true);
+        requestRefresh(false);
     }
 
     // Visit button of a recent card (template of another island): the template is opened and its
@@ -632,6 +637,7 @@
         zw: null,            // island watch { v: viewed zone id, n: buildings, own: their owner, at: last change, stale }
         watchT: null,
         timer: null,
+        sent: [],            // Only commands awaiting an event; swap-remove by slot.
         lastSend: 0,
         seq: 0
     };
@@ -1121,13 +1127,13 @@
 
     // Wait for the template island to settle, outside refresh and packet loss.
     // Individual rows are not revalidated here.
+    function recovering(g) {
+        return !!(g && (safe(function () { return g.mRefreshZoneIsActive; }, false) ||
+            safe(function () { return g.mPacketLost; }, false) || safe(function () { return g.mConnectionLost; }, false)));
+    }
+
     function zoneReady(zoneId) {
-        var g = gi();
-        if (g && (safe(function () { return g.mRefreshZoneIsActive; }, false) ||
-                safe(function () { return g.mPacketLost; }, false) ||
-                safe(function () { return g.mConnectionLost; }, false))) {
-            return false;
-        }
+        if (recovering(gi())) return false;
         var w = zoneWatch();
         return w.v === Number(zoneId) && w.n > 0 && !w.stale && now() - w.vAt >= ZONE_SETTLE;
     }
@@ -1146,7 +1152,7 @@
         return { st: pj.st === 'sent' ? 'pending' : 'queued', tip: pj.run.name };
     }
 
-    function analyzeRow(item, ctx) {
+    function analyzeRow(item, ctx, previous) {
         var grid = Number(item.buiGrid),
             buffName = String(item.buffName || ''),
             buiName = String(item.buiName || '');
@@ -1157,6 +1163,11 @@
         };
         var remove = isRemoveBuff(buffName), after = false, failed = false, q = queuedState(ctx.zoneId, grid, buffName);
         if (q && q.after) { after = true; q = null; }
+        if (q && previous) {
+            // A queue overlay changes only the status. Keep the level from the selection snapshot.
+            r.level = previous.level; r.st = q.st; r.tip = q.tip;
+            return r;
+        }
         var bui = ctx.zoneOk ? safe(function () { return ctx.zone.GetBuildingFromGridPosition(grid); }, null) : null;
         if (bui && String(safe(function () { return bui.GetBuildingName_string(); }, '')) !== buiName) bui = null;
         if (bui) {
@@ -1180,15 +1191,19 @@
             // Expired effects are analysed again; failures retain their marker.
             var key = ctx.zoneId + ':' + grid, res = E.res[key];
             if (res && res.buff === buffName) {
-                var hit = remove ? !act : !!(act && act.name === buffName);
+                var hit = remove ? (res.st !== 'unk' && !act) : !!(act && act.name === buffName);
                 if (hit || (res.st === 'done' && (now() - (res.at || 0) < DONE_HOLD ||
                         (!remove && !(buffDuration(buffDef(buffName, ctx), ctx.mode) > 0))))) {
                     r.st = 'done';
                     if (act && !remove) setActive(r, act, buffName);
                     return r;
                 }
-                if (res.st === 'done') delete E.res[key];
-                else failed = true;
+                if (res.st === 'unk' && now() - res.at < DONE_HOLD) {
+                    r.st = 'unk';
+                    return r;
+                }
+                if (res.st === 'failed') failed = true;
+                else delete E.res[key];
             }
         }
         rowState(r, bui, act, ctx, after);
@@ -1313,8 +1328,8 @@
         return out;
     }
 
-    // Quick update: only the rows whose command or building changed (and the rows still waiting
-    // in the queue) are analysed again; false: a full analysis is needed.
+    // Only changed cells need a game read. Enqueue, send, completion and external buff events touch them.
+    // A change of island context still requires a full analysis.
     function updateRows() {
         var rec = S.record;
         if (!rec || !S.ctx) return false;
@@ -1324,8 +1339,8 @@
         E.touch = {};
         for (var i = 0; i < rows.length; i++) {
             var r = rows[i];
-            if (!touched[rec.zoneId + ':' + r.grid] && r.st !== 'queued' && r.st !== 'pending') continue;
-            rows[i] = analyzeRow({ buiGrid: r.grid, buffName: r.buffName, buiName: r.buiName }, ctx);
+            if (!touched[rec.zoneId + ':' + r.grid]) continue;
+            rows[i] = analyzeRow({ buiGrid: r.grid, buffName: r.buffName, buiName: r.buiName }, ctx, r);
         }
         S.ctx = ctx;
         applySelection();
@@ -1400,7 +1415,7 @@
         if (!d) return;
         var mine = Number(safe(function () { return d.buffOwnerID; }, -2)) === myId(), used = false;
         // Matched by building and buff whatever owner id it carries: the building has the buff now.
-        try { used = confirmBuff(d); } catch (err) { log(err); }
+        try { used = confirmBuff(d, mine); } catch (err) { log(err); }
         if (mine && S.rec && !used) recordBuff(d);
         if (!used) {
             try { noteBuff(d, mine); } catch (err2) { log(err2); }
@@ -1468,20 +1483,32 @@
         E.dirty = true;
     }
 
-    // Results: done, unk (counted as done), buffed, fail, skip.
+    function untrackSent(job) {
+        var slot = job.sentSlot, last = E.sent.pop();
+        if (last !== job) { E.sent[slot] = last; last.sentSlot = slot; }
+        job.sentSlot = -1;
+        job.stackObj = null;
+    }
+
+    // Results: confirmed, unknown, already buffed, out of stock, failed or skipped.
     // Reasons: nostock, unavail, cancel.
     function finishJob(job, st, why) {
         if (job.st !== 'wait' && job.st !== 'sent') return;
+        if (job.st === 'sent') untrackSent(job);
+        else if (job.sends) job.run.retries--;
+        job.run.remaining--;
         job.st = st;
         job.why = why || '';
         pendRemove(job);
         touch(job);
         var run = job.run;
-        if (st === 'done' || st === 'unk') run.ok++;
+        if (st === 'done') run.ok++;
+        else if (st === 'unk') run.unknown++;
         else if (st === 'buffed') run.buffed++;
+        else if (st === 'nostock') run.nostock++;
         else if (st === 'fail') run.fail++;
         else run.skip++;
-        if (st === 'done' || st === 'fail') E.res[job.key] = { st: st === 'done' ? 'done' : 'failed', buff: job.buffName, at: now() };
+        if (st === 'done' || st === 'fail' || st === 'unk') E.res[job.key] = { st: st === 'fail' ? 'failed' : st, buff: job.buffName, at: now() };
     }
 
     // Adds rows of a template to the queue. They were checked when they were chosen and are sent as
@@ -1494,7 +1521,7 @@
             name: String(name || rec.zoneUser || ('#' + seq)),
             zoneId: zoneId,
             zoneUser: String(rec.zoneUser || ''),
-            jobs: [], total: 0, ok: 0, buffed: 0, fail: 0, skip: 0, cancelled: false, waitZone: false
+            jobs: [], total: 0, remaining: 0, cursor: 0, retries: 0, ok: 0, unknown: 0, buffed: 0, nostock: 0, fail: 0, skip: 0, cancelled: false, waitZone: false, stockAt: 0
         };
         for (var i = 0; i < items.length; i++) {
             var it = items[i], grid = Number(it.buiGrid);
@@ -1512,7 +1539,7 @@
             touch(run.jobs[i]);
             delete E.res[run.jobs[i].key];
         }
-        run.total = run.jobs.length;
+        run.remaining = run.total = run.jobs.length;
         E.runs.push(run);
         syncSub();
         pump();
@@ -1534,8 +1561,8 @@
             return;
         }
         alertMsg(txt('sent'));
-        if (cfg.autoMin && setMinimized(true)) refresh(false);
-        else refresh(true);
+        if (cfg.autoMin) setMinimized(true);
+        requestRefresh(false);
     }
 
     function schedule(ms) {
@@ -1594,14 +1621,16 @@
     }
 
     // Pace FIFO jobs; retries take priority and wait for their island to be ready.
-    // Skip already-buffed buildings; missing stock fails the job.
+    // A stock miss waits for a fresh inventory before any rows are closed.
     function sendNext(t) {
-        var changed = false, zc = null, vok = null;
-        for (var i = 0; i < E.runs.length; i++) {
+        var changed = false, zc = null, vec, n, missing = {};
+        runs: for (var i = 0; i < E.runs.length; i++) {
             var run = E.runs[i], ready = null;
-            if (run.cancelled) continue;
-            for (var pass = 0; pass < 2; pass++) {
-                for (var j = 0; j < run.jobs.length; j++) {
+            if (run.cancelled || t < run.stockAt) continue;
+            for (var pass = run.retries ? 0 : 1; pass < 2; pass++) {
+                // Retries have their own pass; the normal pass never walks the completed prefix.
+                if (pass) while (run.cursor < run.jobs.length && run.jobs[run.cursor].st !== 'wait') run.cursor++;
+                for (var j = pass ? run.cursor : 0; j < run.jobs.length; j++) {
                     var job = run.jobs[j];
                     if (job.st !== 'wait') continue;
                     if (pass === 0 ? !(job.sends > 0) : (job.sends > 0)) continue;
@@ -1615,20 +1644,31 @@
                         }
                     }
                     if (!ready) break;
-                    if (vok === null) vok = !!buffVector();
-                    if (!vok) return changed;                   // star menu not available right now
-                    var it = stockItem(job.buffName, t);
+                    if (n === undefined) {
+                        vec = buffVector();
+                        n = Number(safe(function () { return vec.length; }, 0));
+                        if (!(n > 0)) E.stock = null;
+                    }
+                    var key = '$' + job.buffName;
+                    var it = !(n > 0) ? STOCK_WAIT : (own(missing, key) ? null : stockItem(job.buffName, t, vec, n));
+                    if (it === STOCK_WAIT) {
+                        if (!run.stockAt) changed = true;
+                        run.stockAt = t + STOCK_RELOAD;
+                        continue runs;
+                    }
+                    if (run.stockAt) { run.stockAt = 0; changed = true; }
+                    if (!it) missing[key] = true;
                     zc = zc || { zone: curZone(), now: clientTime(), player: curPlayer(), gi: gi() };
                     if (!isRemoveBuff(job.buffName)) {
                         var bState = buffedStateNow(job, it, zc);
                         if (bState) {
-                            finishJob(job, bState);
+                            finishJob(job, bState, bState === 'fail' ? 'unavail' : '');
                             changed = true;
                             continue;
                         }
                     }
                     if (!it) {
-                        finishJob(job, 'fail', 'nostock');
+                        finishJob(job, job.sends ? 'unk' : 'nostock', 'nostock');
                         changed = true;
                         continue;
                     }
@@ -1647,64 +1687,100 @@
         var act = bui ? activeBuff(bui, zc.now) : null;
         if (act) return (job.sends > 0 && act.name === job.buffName) ? 'done' : 'buffed';
         var ap = it ? safe(function () { return it.b.IsApplyable(zc.player, zc.gi, job.buiGrid); }, null) : null;
-        if (typeof ap === 'number' && ap === AP_MAX_BUFFS) return job.sends > 0 ? 'done' : 'buffed';
+        if (ap === AP_MAX_BUFFS) return 'buffed';
+        // Consume the result of the existing game probe, without adding another probe.
+        if (ap === AP_NO_BUILDING || ap === AP_NO_DEPOSIT) return job.sends ? 'unk' : 'fail';
         return '';
     }
 
     // Use the first stack after this queue's reservations.
     // Refresh on player/zone changes, cache expiry or missing stock.
-    function stockItem(name, t) {
-        var s = E.stock, v = E.zw ? E.zw.vAt : 0, p = curPlayer(), it;
-        if (!s || s.v !== v || s.p !== p || t - s.at >= STOCK_MAX_AGE) s = E.stock = { at: t, v: v, p: p, map: readStock() };
-        it = freeItem(s.map[name]);
-        if (it || t - s.at < STOCK_RELOAD) return it;
-        s.map = readStock();
-        s.at = t;
-        s.p = p;
-        return freeItem(s.map[name]);
+    function stockItem(name, t, vec, n) {
+        var s = E.stock, v = E.zw ? E.zw.vAt : 0, p = curPlayer(), key = '$' + name;
+        if (n === undefined) {
+            vec = buffVector();
+            n = Number(safe(function () { return vec.length; }, 0));
+            if (!(n > 0)) { E.stock = null; return STOCK_WAIT; }
+        }
+        if (!s || s.v !== v || s.p !== p) s = E.stock = { at: null, v: v, p: p, miss: {}, map: null };
+        var first = s.miss[key], recheck = first !== undefined && t - first >= STOCK_RELOAD;
+        if (s.at === null || t - s.at >= STOCK_MAX_AGE || ((!s.map || !s.map.complete || recheck) && t - s.at >= STOCK_RELOAD)) {
+            s.map = readStock(vec, n);
+            s.at = t;
+            if (!s.map.complete) s.miss = {};
+        }
+        var it = freeItem(s.map.items[key]);
+        if (it === STOCK_WAIT || (!it && !s.map.complete)) {
+            s.map.complete = false;
+            delete s.miss[key];
+            return STOCK_WAIT;
+        }
+        if (it) {
+            if (first !== undefined) delete s.miss[key];
+            return it;
+        }
+        if (first === undefined) s.miss[key] = t;
+        if (!recheck || s.at - first < STOCK_RELOAD) return STOCK_WAIT;
+        // Outstanding sends may still be reserving the last visible items.
+        if (hasSentBuff(name)) { s.miss[key] = t; return STOCK_WAIT; }
+        delete s.miss[key];
+        return null;
     }
 
-    // Star menu stacks per buff name, in the order of the star menu.
-    function readStock() {
-        var out = {}, vec = buffVector();
-        var n = vec ? Number(safe(function () { return vec.length; }, 0)) : 0;
-        for (var i = 0; i < n; i++) {
-            var b = vec[i], name = b ? stackName(b) : '';
-            if (name) (out[name] || (out[name] = [])).push({ b: b, id: stackId(b) });
-        }
-        return out;
+    function hasSentBuff(name) {
+        for (var i = 0; i < E.sent.length; i++) if (E.sent[i].buffName === name) return true;
+        return false;
+    }
+
+    function readStock(vec, n) {
+        var result = { items: {}, complete: true }, out = result.items;
+        try {
+            for (var i = 0; i < n; i++) {
+                var b = vec[i], name = b ? stackName(b) : '', id = name ? stackId(b) : '';
+                if (!name || !id) { result.complete = false; continue; }
+                var key = '$' + name;
+                (out[key] || (out[key] = [])).push({ b: b, id: id });
+            }
+        } catch (e) { result.complete = false; }
+        return result;
     }
 
     function freeItem(list) {
+        var unknown = false;
         for (var i = 0; list && i < list.length; i++) {
-            if (stackAmount(list[i].b) - sentFrom(list[i].id) > 0) return list[i];
+            var raw = safe(function () { return list[i].b.GetAmount(); }, null), amount = Number(raw);
+            if (raw == null || !isFinite(amount) || amount < 0) { unknown = true; continue; }
+            if (amount > 0 && amount - sentFrom(list[i].id) > 0) return list[i];
         }
-        return null;
+        return unknown ? STOCK_WAIT : null;
     }
 
     // Commands sent from a star menu stack that the server has not answered yet.
     function sentFrom(id) {
         var c = 0;
-        for (var i = 0; id && i < E.runs.length; i++) {
-            var jobs = E.runs[i].jobs;
-            for (var j = 0; j < jobs.length; j++) {
-                if (jobs[j].st === 'sent' && jobs[j].stack === id) c++;
-            }
-        }
+        for (var i = 0; id && i < E.sent.length; i++) if (E.sent[i].stack === id) c++;
         return c;
     }
 
     function sendJob(job, it, t) {
         E.lastSend = t;
+        var isRetry = job.sends > 0;
+        if (isRetry) job.run.retries--;
+        // Publish the pending state first: a synchronous notification may finish this job.
+        job.st = 'sent';
+        job.sends++;
+        job.sentAt = t;
+        job.checkAt = t + RESULT_TIMEOUT;
+        job.interrupted = false;
+        job.stack = it.id;
+        job.stackObj = it.b;
+        job.sentSlot = E.sent.length;
+        E.sent.push(job);
         if (!sendApply(gi(), it.b, job.buiGrid)) {
-            finishJob(job, 'fail', 'unavail');
+            if (job.st === 'sent') finishJob(job, isRetry ? 'unk' : 'fail', 'unavail');
             return;
         }
-        job.sends = (job.sends || 0) + 1;
-        job.st = 'sent';
-        job.sentAt = t;
-        job.stack = it.id;
-        touch(job);
+        if (job.st === 'sent') touch(job);
     }
 
     // APPLY_BUFF exactly like the stock module (sendBuffPacket): SendServerAction with the dUniqueID
@@ -1725,54 +1801,52 @@
         return (bui && String(safe(function () { return bui.GetBuildingName_string(); }, '')) === job.buiName) ? bui : null;
     }
 
-    // Observe the effect: done, buffed for another effect, or an empty string when inconclusive.
-    function sentState(job, ctx) {
+    // Late fallback only. Silence, a read error or a missing effect is not a rejection.
+    function lateResult(job, ctx, t) {
         var bui = sentBuilding(job, ctx);
-        if (!bui) return '';
+        if (!bui) return 'unk';
         var act = activeBuff(bui, ctx.now);
-        if (isRemoveBuff(job.buffName)) return act ? '' : 'done';
-        return act ? (act.name === job.buffName ? 'done' : 'buffed') : '';
+        // Absence alone does not prove a removal; never retry instantaneous/removal buffs blindly.
+        if (isRemoveBuff(job.buffName)) return 'unk';
+        if (act) return act.name === job.buffName ? 'done' : 'buffed';
+        if (job.interrupted && !job.run.cancelled && job.sends < MAX_SENDS && safe(function () {
+            var def = job.stackObj.GetBuffDefinition();
+            return def.GetBuffType() === 0 && def.getDuration(durMode(job.run.zoneId)) > t - job.sentAt &&
+                bui.productionBuff === null && bui.mBuffs_vector.length === 0;
+        }, false)) return 'retry';
+        return 'unk';
     }
 
-    // Check sent jobs against building state; retry after RESULT_TIMEOUT up to MAX_SENDS.
-    // An unseen island at timeout produces unk, currently counted as done.
     function checkSent(t) {
-        var changed = false, zs = {};
-        for (var i = 0; i < E.runs.length; i++) {
-            var run = E.runs[i];
-            for (var j = 0; j < run.jobs.length; j++) {
-                var job = run.jobs[j], age = t - job.sentAt;
-                if (job.st !== 'sent' || age < EARLY_CHECK) continue;
-                var zc = own(zs, run.zoneId) ? zs[run.zoneId] :
-                    (zs[run.zoneId] = { zone: curZone(), now: clientTime(), zoneOk: zoneReady(run.zoneId) });
-                var v = zc.zoneOk ? sentState(job, zc) : '';
-                if (!v && age >= RESULT_TIMEOUT) {
-                    if (run.cancelled) {
-                        v = 'skip';
-                    } else if (!zc.zoneOk) {
-                        // Do not time out while a zone refresh or packet loss recovery is in progress on this island.
-                        if (viewedZone() === Number(run.zoneId)) continue;
-                        v = 'unk';
-                    } else if ((job.sends || 1) < MAX_SENDS) {
-                        job.st = 'wait';
-                        job.stack = '';
-                        touch(job);
-                        changed = true;
-                        continue;
-                    } else {
-                        v = 'fail';
-                    }
-                }
-                if (!v) continue;
-                finishJob(job, v, v === 'skip' ? 'cancel' : '');
-                changed = true;
+        if (!E.sent.length) return false;
+        var changed = false, zones = {}, g = gi(), interrupted = recovering(g), viewed = viewedZone();
+        for (var i = E.sent.length - 1; i >= 0; i--) {
+            var job = E.sent[i], run = job.run;
+            if (interrupted && run.zoneId === viewed) job.interrupted = true;
+            if (t < job.checkAt) continue;
+            var v = 'unk';
+            if (run.zoneId === viewed) {
+                var ctx = own(zones, viewed) ? zones[viewed] : (zones[viewed] =
+                    { zone: curZone(), now: clientTime(), ready: !interrupted && zoneReady(viewed) });
+                if (!ctx.ready && !run.cancelled) { job.checkAt = t + STOCK_RELOAD; continue; }
+                if (ctx.ready) v = lateResult(job, ctx, t);
             }
+            if (v === 'retry') {
+                untrackSent(job);
+                job.stack = '';
+                job.st = 'wait';
+                run.retries++;
+                touch(job);
+            } else {
+                finishJob(job, v, v === 'unk' ? 'unconfirmed' : '');
+            }
+            changed = true;
         }
         return changed;
     }
 
-    // Own 'buffApplied' matching a sent command: the command is done.
-    function confirmBuff(d) {
+    // Attribute a matching event to its owner, without reading the whole building again.
+    function confirmBuff(d, mine) {
         if (!busy()) return false;
         var grid = Number(safe(function () { return d.target.GetGrid(); }, NaN));
         var name = String(safe(function () { return d.buff.GetBuffDefinition().GetName_string(); }, '') || '');
@@ -1780,7 +1854,8 @@
         if (!l) return false;
         for (var i = 0; i < l.length; i++) {
             if (l[i].st === 'sent' && l[i].buffName === name) {
-                finishJob(l[i], 'done');
+                if (!mine && isRemoveBuff(name)) return false;
+                finishJob(l[i], mine ? 'done' : 'buffed');
                 schedule(0);
                 return true;
             }
@@ -1788,12 +1863,7 @@
         return false;
     }
 
-    function runOpen(run) {
-        for (var j = 0; j < run.jobs.length; j++) {
-            if (run.jobs[j].st === 'wait' || run.jobs[j].st === 'sent') return true;
-        }
-        return false;
-    }
+    function runOpen(run) { return run.remaining > 0; }
 
     // Buildings buffed by a template: confirmed commands and buildings that were buffed already.
     function runBuffed(r) { return r.ok + (r.buffed || 0); }
@@ -1801,7 +1871,9 @@
     function runSummary(lr) {
         if (!lr) return '';
         return (lr.name ? lr.name + ' - ' : '') + (lr.reason === 'done' ? txt('done') : txt('cancelled')) +
-            ': ' + runBuffed(lr) + ' / ' + lr.total;
+            ': ' + runBuffed(lr) + ' / ' + lr.total + (lr.nostock ? '; ' + txt('stockShort') + ': ' + lr.nostock : '') +
+            (lr.fail ? '; ' + txt('failed') + ': ' + lr.fail : '') +
+            (lr.unknown ? '; ' + txt('unconfirmed') + ': ' + lr.unknown : '');
     }
 
     function finishRuns() {
@@ -1812,7 +1884,7 @@
             E.runs.splice(i--, 1);
             var sum = {
                 id: run.id, name: run.name, reason: run.cancelled ? 'cancel' : 'done',
-                total: run.total, ok: run.ok, buffed: run.buffed, fail: run.fail, skip: run.skip
+                total: run.total, ok: run.ok, unknown: run.unknown, buffed: run.buffed, nostock: run.nostock, fail: run.fail, skip: run.skip
             };
             E.done.unshift(sum);
             if (E.done.length > KEEP_DONE) E.done.length = KEEP_DONE;
@@ -1863,7 +1935,7 @@
         for (var i = 0; i < E.runs.length; i++) {
             var r = E.runs[i], left = runLeft(r);
             out.push({
-                id: r.id, name: r.name, zoneId: r.zoneId, total: r.total, ok: r.ok, buffed: r.buffed, fail: r.fail, skip: r.skip,
+                id: r.id, name: r.name, zoneId: r.zoneId, total: r.total, ok: r.ok, unknown: r.unknown, buffed: r.buffed, nostock: r.nostock, waitStock: !!r.stockAt, fail: r.fail, skip: r.skip,
                 wait: left.wait, sent: left.sent, cancelled: r.cancelled, waitZone: !!r.waitZone
             });
         }
@@ -2487,6 +2559,7 @@
         done: ['IconPlayerIn', 'done', 'ok'],
         pending: ['IconPlayerWait', 'pending', 'wait'],
         queued: ['IconPlayerWait', 'queued', 'wait'],
+        unk: ['IconPlayerWait', 'unconfirmed', 'dim'],
         failed: ['FailedIcon', 'failed', 'bad'],
         zone: ['ButtonIconSendToOtherZone', 'otherIsland', 'bad'],
         loading: ['IconPlayerWait', 'loading', 'wait'],
@@ -2614,7 +2687,7 @@
 
     function runName(run) { return run.name || run.zoneUser || ('#' + run.id); }
 
-    function runDone(run) { return run.ok + (run.buffed || 0) + run.fail + run.skip; }
+    function runDone(run) { return run.ok + (run.unknown || 0) + (run.buffed || 0) + (run.nostock || 0) + run.fail + run.skip; }
 
     // The template shown in the progress line: the first one that is not waiting for its island.
     function activeRun() {
@@ -2698,9 +2771,19 @@
         return h;
     }
 
+    function stockCount(o) {
+        return o.nostock ? '<span class="bm-pc"' + tipAttr(txt('stockShort')) + '>' + ic('BuildQueueResourceMissing', 18, 18) + o.nostock + '</span>' : '';
+    }
+
+    function unknownCount(o) {
+        return o.unknown ? '<span class="bm-pc"' + tipAttr(txt('status') + ': ' + txt('unconfirmed')) + '>' +
+            ic('IconPlayerWait', 18, 18) + esc(txt('unconfirmed')) + ': ' + o.unknown + '</span>' : '';
+    }
+
     function progCounts(o) {
         return '<span class="bm-pc"' + tipAttr(txt('done')) + '>' + ic('IconPlayerIn', 20, 20) + o.ok + '</span>' +
             (o.buffed ? '<span class="bm-pc"' + tipAttr(txt('buffed')) + '>' + ic('BuffStarIndicator1', 18, 18) + o.buffed + '</span>' : '') +
+            stockCount(o) + unknownCount(o) +
             (o.fail ? '<span class="bm-pc"' + tipAttr(txt('failed')) + '>' + ic('FailedIcon', 17, 20) + o.fail + '</span>' : '') +
             (o.skip ? '<span class="bm-pc"' + tipAttr(txt('cancelled')) + '>' + ic('ButtonIconAbort', 20, 19) + o.skip + '</span>' : '');
     }
@@ -2708,7 +2791,7 @@
     function sumHead(lr) { return lr.reason === 'done' ? txt('done') : txt('cancelled'); }
 
     function sumIcon(lr) {
-        return lr.reason === 'cancel' ? 'ButtonIconAbort' : ((lr.fail || lr.skip) ? 'IconToolTipWarning' : 'IconPlayerIn');
+        return lr.reason === 'cancel' ? 'ButtonIconAbort' : ((lr.fail || lr.skip || lr.nostock) ? 'IconToolTipWarning' : (lr.unknown ? 'IconPlayerWait' : 'IconPlayerIn'));
     }
 
     // Active template with its progress, the rest of the queue as chips; when the queue is empty,
@@ -2727,8 +2810,8 @@
                 (run.waitZone ? '<button type="button" class="bm-btn bm-sm" data-bm="visitRun" data-id="' + run.id + '">' +
                     ic('ButtonIconSendToOtherZone', 22, 20) + '<span>' + esc(txt('visit')) + '</span></button>' : '') +
                 '<span class="bm-pt"' + tipAttr(tip) + '>' + ic(icon, 20, 20) + esc(runName(run)) + '</span>' +
-                (run.waitZone ?
-                    '<span class="bm-pw">' + esc(txt('waitZone') + ': ' + user) + '</span>' :
+                (run.waitZone || run.stockAt ?
+                    '<span class="bm-pw">' + esc(run.waitZone ? txt('waitZone') + ': ' + user : txt('waitStock')) + '</span>' :
                     '<span class="bm-bar"><i style="width:' + pct + '%"></i></span>') +
                 '<span class="bm-pc"><b>' + done + '</b> / ' + run.total + '</span>' +
                 progCounts(run) + '</div>';
@@ -2758,6 +2841,7 @@
                 esc(lr.name || sumHead(lr)) + '</span>' +
             '<span class="bm-pc">' + esc(sumHead(lr)) + ': <b>' + runBuffed(lr) + '</b> / ' + lr.total + '</span>' +
             (lr.buffed ? '<span class="bm-pc"' + tipAttr(txt('buffed')) + '>' + ic('BuffStarIndicator1', 18, 18) + lr.buffed + '</span>' : '') +
+            stockCount(lr) + unknownCount(lr) +
             (lr.fail ? '<span class="bm-pc"' + tipAttr(txt('failed')) + '>' + ic('FailedIcon', 17, 20) + lr.fail + '</span>' : '') +
             (lr.skip ? '<span class="bm-pc"' + tipAttr(txt('cancelled')) + '>' + ic('ButtonIconAbort', 20, 19) + lr.skip + '</span>' : '') +
             '</div>';
@@ -2766,6 +2850,8 @@
             for (i = 1; i < E.done.length; i++) {
                 r = E.done[i];
                 older += '<span class="bm-qi"' + tipAttr(sumHead(r) + (r.buffed ? '\n' + txt('buffed') + ': ' + r.buffed : '') +
+                        (r.nostock ? '\n' + txt('stockShort') + ': ' + r.nostock : '') +
+                        (r.unknown ? '\n' + txt('unconfirmed') + ': ' + r.unknown : '') +
                         (r.fail ? '\n' + txt('failed') + ': ' + r.fail : '') +
                         (r.skip ? '\n' + txt('cancelled') + ': ' + r.skip : '')) + '>' + ic(sumIcon(r), 16, 16) +
                     '<span class="bm-qn">' + esc(r.name || '#' + r.id) + '</span><b>' + runBuffed(r) + ' / ' + r.total + '</b></span>';
@@ -3382,7 +3468,7 @@
             tipCheck();
             if (!isOpen() || isMinimized() || S.rec) return;
             if (S.needFull || zoneSig() !== S.zoneSig) { requestRefresh(true); return; }
-            if (S.record && now() - S.lastAuto >= AUTO_REFRESH) { refresh(false); return; }
+            if (S.record && !busy() && now() - S.lastAuto >= AUTO_REFRESH) { refresh(false); return; }
             tickTimes();
         } catch (e) {
             log(e);
@@ -3504,6 +3590,7 @@
         if (E.watchT) clearInterval(E.watchT);
         S.refreshT = S.searchT = S.fitT = S.settleT = E.watchT = null;
         E.runs = [];
+        E.sent = [];
         E.pend = {};
         E.stock = null;
         S.rec = null;
@@ -3541,7 +3628,7 @@
             loadCfg: loadCfg, renderBody: renderBody, renderProg: renderProg, refresh: refresh, onAction: onAction,
             addRecentTemplate: addRecentTemplate, removeRecentTemplate: removeRecentTemplate, onSaved: onSaved,
             visitRecent: visitRecent, recentsHtml: recentsHtml, zoneWatch: zoneWatch, zoneReady: zoneReady,
-            txt: txt, renderInfo: renderInfo, sendNext: sendNext, checkSent: checkSent, stockItem: stockItem,
+            txt: txt, updateRows: updateRows, renderInfo: renderInfo, sendNext: sendNext, checkSent: checkSent, stockItem: stockItem,
             queueInfo: queueInfo, runSummary: runSummary
         };
     }
